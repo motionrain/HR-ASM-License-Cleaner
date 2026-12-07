@@ -155,7 +155,7 @@ Der Urheber übernimmt keinerlei Haftung für direkte oder indirekte Schäden, D
 
 ## 10. Geistiges Eigentum, Lizenz & Kontakt
 
-**HR ASM License Cleaner (v5)**  
+**HR ASM License Cleaner**  
 © 2026 Hans Richter – Alle Rechte vorbehalten.
 
 Das gesamte geistige Eigentum an dieser Software – einschließlich des Quellcodes, der Dokumentation, des Namens **„HR ASM License Cleaner“** sowie sämtlicher enthaltener **Logos, Icons und Grafiken** – liegt ausschließlich bei **Hans Richter**.
@@ -166,4 +166,4 @@ Das gesamte geistige Eigentum an dieser Software – einschließlich des Quellco
 ### Kontakt für Nutzungsberechtigungen & Anfragen (KMZ / Schulträger)
 
 **Hans Richter**  
-E-Mail: [hgr3dsm@googlemail.com](mailto:hgr3dsm@googlemail.com)
+**E-Mail: [hgr3dsm@googlemail.com](mailto:hgr3dsm@googlemail.com)**
