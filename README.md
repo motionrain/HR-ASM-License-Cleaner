@@ -35,11 +35,18 @@ Direkt nach dem Einladen einer `.vpptoken`-Datei (100 % lesend) zeigt das Tool i
 - Exakte Auswertung des VPP-v2-Feldes `revocable` (widerrufbare Apps vs. dauerhaft nicht widerrufbare Inhalte wie einzelne gekaufte eBooks).
 - Aufschlüsselung nach **Aktuell verwendet**, **Frei verfügbar** sowie **eindeutigen Seriennummern und Benutzer-IDs**.
 
-### 3. Abgesicherter Komplett-Reset (`/mdm/v2/assets/revoke`)
+### 3. Interaktive Sortierung, Geräte-Drilldown & CSV-Inventarexport
+- **Aktive Spaltensortierung:** Alle Spalten der App-Tabelle (*App / Inhalt*, *Gesamt*, *Verwendet*, *Frei*, *Status*) sind per Klick aufsteigend/absteigend sortierbar. Die Suche filtert sowohl nach App-Name/Adam-ID als auch direkt nach einzelnen Seriennummern.
+- **Klick auf eine App (Geräte-Übersicht):** Zeigt sofort alle Seriennummern und Benutzer-IDs an, denen diese App aktuell zugewiesen ist – inkl. interner Gerätesuche und Einzel-CSV-Export.
+- **CSV-Export der Zuweisungen (Excel):** Exportiert auf Knopfdruck die komplette Zuordnung **App ↔ Seriennummer / Benutzer-ID** sowie den gesamten Lizenzbestand als Excel-kompatible CSV-Datei (UTF-8-BOM, Semikolon-getrennt).
+
+### 4. Gezielter Einzelentzug (`/mdm/v2/assets/disassociate`) & Komplett-Reset (`/mdm/v2/assets/revoke`)
+- **Einzelne App-Lizenzen entziehen:** In der aufgeklappten App-Ansicht lassen sich wahlweise **alle Lizenzen genau dieser einen App** oder **nur gezielt per Checkbox markierte Seriennummern** über Apples `POST /mdm/v2/assets/disassociate` entziehen – alle übrigen Apps auf den Geräten bleiben unberührt.
+- **Komplett-Reset:**
 - Entzieht in automatischen Batches (entsprechend der von Apple gemeldeten Service-Limits) sämtliche widerrufbaren Lizenzen aller gefundenen Seriennummern und Benutzer-IDs in einem Vorgang.
 - Zweistufige Schutzsperre: Bestätigung der MDM-Entkopplung (Checkbox) **und** explizite Eingabe des Bestätigungswortes `RESET`.
 
-### 4. Offizielle Verifizierung & Nachweis-Export (`/mdm/v2/status`)
+### 5. Offizielle Verifizierung & Nachweis-Export (`/mdm/v2/status`)
 - Aktives Polling jeder Apple-Event-ID bis zum offiziellen Status `COMPLETE`.
 - Automatische Nachprüfung des Token-Bestands bei Apple inkl. Vorher-/Nachher-Tabelle pro App und Liste aller entkoppelten Seriennummern.
 - Klare Status-Bestätigung (**„Bestätigt: Alle Lizenzen wurden vollständig entzogen (0 aktiv)“**) inkl. Button **„Erneut verifizieren“** bei verzögerten Apple-Zählern.
@@ -77,7 +84,7 @@ Direkt nach dem Einladen einer `.vpptoken`-Datei (100 % lesend) zeigt das Tool i
 - **Node.js LTS (Version 20 oder neuer)** – wird bei Bedarf automatisch durch `install.bat` über `winget` angeboten
 
 ### Schritt-für-Schritt-Installation
-1. **Archiv entpacken:** Entpacke `HR-ASM-License-Cleaner-Final.zip` vollständig in einen festen lokalen Ordner, z. B.:
+1. **Archiv entpacken:** Entpacke `HR-ASM-License-Cleaner-v1.2.zip` vollständig in einen festen lokalen Ordner, z. B.:
    ```text
    C:\Tools\HR-ASM-License-Cleaner\
    ```
@@ -92,6 +99,24 @@ Direkt nach dem Einladen einer `.vpptoken`-Datei (100 % lesend) zeigt das Tool i
    - Das Konsolenfenster während der Nutzung geöffnet lassen; zum Beenden einfach schließen oder `STRG+C` drücken.
 
 *(Zum Entfernen der Desktop- und Startmenü-Verknüpfungen liegt `uninstall-shortcuts.bat` bei.)*
+
+---
+
+## Büro-LAN-Freigabe & Windows-Firewall (ab v1.2)
+
+Standardmäßig startet `start.bat` strikt lokal auf `127.0.0.1:3145`. Wenn Kolleginnen und Kollegen im selben Büro/KMZ-Netzwerk das Tool direkt über deinen PC im Browser nutzen sollen:
+
+1. **Firewall einmalig freigeben:** Starte **`firewall-lan-freigeben.bat`** per Doppelklick (fragt automatisch nach Administratorrechten).
+   - Erstellt die eingehende Windows-Defender-Firewall-Regel **`HR ASM License Cleaner (LAN Port 3145)`** für **TCP-Port 3145**.
+   - **Sicherheitsprofil:** Die Freigabe gilt ausschließlich für **Domänen- und Privatnetzwerke** (`domain,private`) – öffentliche Netzwerke (z. B. Hotel-/Café-WLAN) bleiben komplett gesperrt.
+   - *(Zum späteren Sperren einfach **`firewall-lan-entfernen.bat`** ausführen.)*
+2. **Im Büro-LAN starten:** Starte das Desktop-Icon **`HR ASM License Cleaner (LAN)`** (oder `start-buero-lan.bat`).
+   - Das Tool bindet an `0.0.0.0:3145` und zeigt sowohl im Konsolenfenster als auch direkt oben in der Web-Oberfläche eine grüne Leiste **„Büro-LAN aktiv“** mit deinem teilbaren Link (`http://<DEINE-IP>:3145` sowie `http://<PC-NAME>:3145`) und einem **„Büro-Link kopieren“**-Button an.
+   - Falls die Firewall-Regel noch fehlt, erkennt `start-buero-lan.bat` das beim Start automatisch und bietet die direkte Einrichtung an.
+3. **Wichtige Hinweise zum LAN-Betrieb:**
+   - **Unabhängige Sitzungen:** Jeder Kollege arbeitet komplett unabhängig im eigenen Browser-Tab – geladene `.vpptoken`-Dateien werden nicht auf dem Host-PC gespeichert.
+   - **Nur im vertrauenswürdigen Büronetz nutzen:** Im LAN-Modus erfolgt die Verbindung zwischen Kollegen-Browser und deinem PC über internes HTTP (die Verbindung von deinem PC zu Apple bleibt durchgehend HTTPS). Nutze den LAN-Modus daher ausschließlich in vertrauenswürdigen internen Büro-/KMZ-Netzwerken.
+   - **Behördennetz / Gruppenrichtlinien:** Falls das Windows-Netzwerkprofil auf „Öffentlich“ steht oder eine Gruppenrichtlinie (GPO) bzw. eine Drittanbieter-Firewall lokale Regeln überschreibt, muss TCP-Port `3145` (eingehend) ggf. über die zentrale IT freigegeben werden.
 
 ---
 

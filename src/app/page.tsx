@@ -1,7 +1,45 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import type { RevokeReport, VerificationStatus, VppSnapshot } from "@/lib/vpp";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import type { RevokeReport, VerificationStatus, VppAssetView, VppSnapshot } from "@/lib/vpp";
+
+type SortField = "name" | "total" | "assigned" | "available" | "status";
+type SortDirection = "asc" | "desc";
+
+interface NetworkInfo {
+  lanMode: boolean;
+  port: number;
+  hostname: string;
+  localUrl: string;
+  hostnameUrl: string;
+  lanUrls: string[];
+  adapters: Array<{ name: string; address: string; url: string; isVirtual: boolean }>;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback unten
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 function formatDate(iso: string | null) {
   if (!iso) return "–";
@@ -18,6 +56,25 @@ function formatDate(iso: string | null) {
 
 function formatNumber(n: number) {
   return n.toLocaleString("de-DE");
+}
+
+function escapeCsvCell(val: string | number | boolean) {
+  return `"${String(val).replace(/"/g, '""')}"`;
+}
+
+function triggerCsvDownload(filename: string, lines: string[]) {
+  const csv = "\uFEFF" + lines.join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function fileTimestamp() {
+  return new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
 }
 
 function computeClientVerificationStatus(snap: VppSnapshot): VerificationStatus {
@@ -41,13 +98,63 @@ export default function HrAsmLicenseCleanerPage() {
 
   const [loadingInspect, setLoadingInspect] = useState(false);
   const [loadingRevoke, setLoadingRevoke] = useState(false);
+  const [disassociatingAdamId, setDisassociatingAdamId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Filter & Sortierung
   const [search, setSearch] = useState("");
   const [onlyAssigned, setOnlyAssigned] = useState(false);
+  const [sortField, setSortField] = useState<SortField>("assigned");
+  const [sortDir, setSortDir] = useState<SortDirection>("desc");
+
+  // App-Detailansicht & gezielter Einzelentzug
+  const [expandedAdamId, setExpandedAdamId] = useState<string | null>(null);
+  const [deviceSearch, setDeviceSearch] = useState("");
+  const [selectedSerials, setSelectedSerials] = useState<string[]>([]);
+  const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
+  const [confirmSingleAction, setConfirmSingleAction] = useState<"selected" | "all" | null>(null);
+
+  // Komplett-Reset Absicherung
   const [mdmConfirmed, setMdmConfirmed] = useState(false);
   const [confirmWord, setConfirmWord] = useState("");
   const [isDragging, setIsDragging] = useState(false);
+
+  // Büro-LAN Netzwerkstatus & Link-Kopieren
+  const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
+  const [selectedLanUrl, setSelectedLanUrl] = useState<string>("");
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/system/network", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: NetworkInfo | null) => {
+        if (!active || !data) return;
+        setNetworkInfo(data);
+        if (data.lanUrls.length > 0) {
+          setSelectedLanUrl(data.lanUrls[0]);
+        } else {
+          setSelectedLanUrl(data.hostnameUrl);
+        }
+      })
+      .catch(() => {
+        // Optional
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleCopyShareUrl(url: string) {
+    if (!url) return;
+    const ok = await copyTextWithFallback(url);
+    if (ok) {
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((prev) => (prev === url ? null : prev));
+      }, 2200);
+    }
+  }
 
   async function inspectToken(rawToken: string, updateActiveReport = false) {
     setLoadingInspect(true);
@@ -76,15 +183,31 @@ export default function HrAsmLicenseCleanerPage() {
         });
         const totalFreed = updatedDiffs.reduce((sum, d) => sum + d.freedLicenses, 0);
 
+        const nextStatus: VerificationStatus =
+          report.mode === "SINGLE_APP_DISASSOCIATE"
+            ? updatedDiffs.every((d) => d.assignedAfter <= Math.max(0, d.assignedBefore - report.totalAssignedBefore))
+              ? "CLEAN"
+              : "PENDING_OR_REMAINING"
+            : computeClientVerificationStatus(nextSnap);
+
         setReport({
           ...report,
           verifiedAt: nextSnap.fetchedAt,
           connection: nextSnap.connection,
-          verificationStatus: computeClientVerificationStatus(nextSnap),
+          verificationStatus: nextStatus,
           totalFreedLicenses: totalFreed,
-          remainingAssignedLicenses: nextSnap.summary.assignedLicenses,
-          remainingRevocableLicenses: nextSnap.summary.revocableAssignedLicenses,
-          remainingIrrevocableLicenses: nextSnap.summary.irrevocableAssignedCount,
+          remainingAssignedLicenses:
+            report.mode === "SINGLE_APP_DISASSOCIATE"
+              ? updatedDiffs[0]?.assignedAfter ?? 0
+              : nextSnap.summary.assignedLicenses,
+          remainingRevocableLicenses:
+            report.mode === "SINGLE_APP_DISASSOCIATE"
+              ? updatedDiffs[0]?.assignedAfter ?? 0
+              : nextSnap.summary.revocableAssignedLicenses,
+          remainingIrrevocableLicenses:
+            report.mode === "SINGLE_APP_DISASSOCIATE"
+              ? 0
+              : nextSnap.summary.irrevocableAssignedCount,
           diffs: updatedDiffs,
           afterSnapshot: nextSnap,
         });
@@ -105,6 +228,10 @@ export default function HrAsmLicenseCleanerPage() {
     setFileName(file.name);
     setToken(content);
     setReport(null);
+    setExpandedAdamId(null);
+    setSelectedSerials([]);
+    setSelectedUserIds([]);
+    setConfirmSingleAction(null);
     setMdmConfirmed(false);
     setConfirmWord("");
     await inspectToken(content, false);
@@ -117,8 +244,52 @@ export default function HrAsmLicenseCleanerPage() {
     setReport(null);
     setError(null);
     setSearch("");
+    setExpandedAdamId(null);
+    setDeviceSearch("");
+    setSelectedSerials([]);
+    setSelectedUserIds([]);
+    setConfirmSingleAction(null);
     setMdmConfirmed(false);
     setConfirmWord("");
+  }
+
+  function toggleSort(field: SortField) {
+    if (sortField === field) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortField(field);
+      setSortDir(field === "name" ? "asc" : "desc");
+    }
+  }
+
+  function toggleExpandAsset(asset: VppAssetView) {
+    if (expandedAdamId === asset.adamId) {
+      setExpandedAdamId(null);
+      setSelectedSerials([]);
+      setSelectedUserIds([]);
+      setDeviceSearch("");
+      setConfirmSingleAction(null);
+    } else {
+      setExpandedAdamId(asset.adamId);
+      setSelectedSerials([]);
+      setSelectedUserIds([]);
+      setDeviceSearch("");
+      setConfirmSingleAction(null);
+    }
+  }
+
+  function toggleSerialSelection(sn: string) {
+    setConfirmSingleAction(null);
+    setSelectedSerials((prev) =>
+      prev.includes(sn) ? prev.filter((item) => item !== sn) : [...prev, sn]
+    );
+  }
+
+  function toggleUserSelection(uid: string) {
+    setConfirmSingleAction(null);
+    setSelectedUserIds((prev) =>
+      prev.includes(uid) ? prev.filter((item) => item !== uid) : [...prev, uid]
+    );
   }
 
   async function handleRevokeAll() {
@@ -136,6 +307,9 @@ export default function HrAsmLicenseCleanerPage() {
       const revokeReport = data as RevokeReport;
       setReport(revokeReport);
       setSnapshot(revokeReport.afterSnapshot);
+      setExpandedAdamId(null);
+      setSelectedSerials([]);
+      setSelectedUserIds([]);
       setConfirmWord("");
       setMdmConfirmed(false);
     } catch (e) {
@@ -145,22 +319,181 @@ export default function HrAsmLicenseCleanerPage() {
     }
   }
 
+  async function handleDisassociateSingleApp(asset: VppAssetView, scope: "selected" | "all") {
+    if (!token || !asset.isRevocable) return;
+    const serialsToDrop = scope === "all" ? asset.assignedSerialNumbers : selectedSerials;
+    const usersToDrop = scope === "all" ? asset.assignedClientUserIds : selectedUserIds;
+
+    if (serialsToDrop.length === 0 && usersToDrop.length === 0) return;
+
+    setDisassociatingAdamId(asset.adamId);
+    setError(null);
+    setConfirmSingleAction(null);
+
+    try {
+      const res = await fetch("/api/vpp/disassociate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token,
+          adamId: asset.adamId,
+          pricingParam: asset.pricingParam,
+          serialNumbers: serialsToDrop,
+          clientUserIds: usersToDrop,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Fehler beim Entziehen der App-Lizenzen.");
+      const singleReport = data as RevokeReport;
+      setReport(singleReport);
+      setSnapshot(singleReport.afterSnapshot);
+      setSelectedSerials([]);
+      setSelectedUserIds([]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unbekannter Fehler beim Einzelentzug");
+    } finally {
+      setDisassociatingAdamId(null);
+    }
+  }
+
+  // CSV-Export 1: Komplette Zuweisungsliste (App <-> Seriennummer / User-ID)
+  function downloadAssignmentsCsv() {
+    if (!snapshot) return;
+    const header = [
+      "App / Inhalt",
+      "Adam-ID",
+      "Produkttyp",
+      "PricingParam",
+      "Widerrufbar",
+      "Zuweisungstyp",
+      "Seriennummer / Benutzer-ID",
+      "Organisation",
+      "Standort",
+      "Stand",
+    ];
+    const rows: string[] = [];
+    const org = snapshot.connection.orgName ?? "-";
+    const loc = snapshot.connection.locationName ?? "-";
+    const ts = formatDate(snapshot.fetchedAt);
+
+    for (const asset of snapshot.assets) {
+      for (const sn of asset.assignedSerialNumbers) {
+        rows.push(
+          [
+            asset.name,
+            asset.adamId,
+            asset.productType,
+            asset.pricingParam,
+            asset.isRevocable ? "Ja" : "Nein",
+            "Gerät (Seriennummer)",
+            sn,
+            org,
+            loc,
+            ts,
+          ]
+            .map(escapeCsvCell)
+            .join(";")
+        );
+      }
+      for (const uid of asset.assignedClientUserIds) {
+        rows.push(
+          [
+            asset.name,
+            asset.adamId,
+            asset.productType,
+            asset.pricingParam,
+            asset.isRevocable ? "Ja" : "Nein",
+            "Benutzer (ClientUserId)",
+            uid,
+            org,
+            loc,
+            ts,
+          ]
+            .map(escapeCsvCell)
+            .join(";")
+        );
+      }
+    }
+
+    triggerCsvDownload(`HR-ASM-Zuweisungen-Geraete-${fileTimestamp()}.csv`, [
+      header.map(escapeCsvCell).join(";"),
+      ...rows,
+    ]);
+  }
+
+  // CSV-Export 2: App-Bestandsübersicht (inkl. aller zugewiesenen Seriennummern)
+  function downloadInventoryCsv() {
+    if (!snapshot) return;
+    const header = [
+      "App / Inhalt",
+      "Adam-ID",
+      "Produkttyp",
+      "Gesamt",
+      "Verwendet",
+      "Frei",
+      "Widerrufbar",
+      "Zugewiesene Seriennummern",
+      "Zugewiesene Benutzer-IDs",
+    ];
+    const rows = sortedAndFilteredAssets.map((a) =>
+      [
+        a.name,
+        a.adamId,
+        a.productType,
+        a.isUnlimited ? "Unbegrenzt" : a.totalCount,
+        a.assignedCount,
+        a.isUnlimited ? "Unbegrenzt" : a.availableCount,
+        a.isRevocable ? "Ja" : "Nein",
+        a.assignedSerialNumbers.join(", "),
+        a.assignedClientUserIds.join(", "),
+      ]
+        .map(escapeCsvCell)
+        .join(";")
+    );
+
+    triggerCsvDownload(`HR-ASM-Lizenzbestand-${fileTimestamp()}.csv`, [
+      header.map(escapeCsvCell).join(";"),
+      ...rows,
+    ]);
+  }
+
+  // CSV-Export 3: Zuweisungen einer einzelnen App
+  function downloadSingleAppCsv(asset: VppAssetView) {
+    if (!snapshot) return;
+    const header = ["App / Inhalt", "Adam-ID", "Zuweisungstyp", "Seriennummer / Benutzer-ID", "Standort", "Stand"];
+    const loc = snapshot.connection.locationName ?? "-";
+    const ts = formatDate(snapshot.fetchedAt);
+    const rows = [
+      ...asset.assignedSerialNumbers.map((sn) =>
+        [asset.name, asset.adamId, "Gerät (Seriennummer)", sn, loc, ts].map(escapeCsvCell).join(";")
+      ),
+      ...asset.assignedClientUserIds.map((uid) =>
+        [asset.name, asset.adamId, "Benutzer (ClientUserId)", uid, loc, ts].map(escapeCsvCell).join(";")
+      ),
+    ];
+    const safeName = asset.name.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40);
+    triggerCsvDownload(`HR-ASM-App-${safeName}-${asset.adamId}-${fileTimestamp()}.csv`, [
+      header.map(escapeCsvCell).join(";"),
+      ...rows,
+    ]);
+  }
+
   function downloadReportJson() {
     if (!report) return;
     const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `HR-ASM-License-Cleaner-Nachweis-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
+    a.download = `HR-ASM-License-Cleaner-Nachweis-${fileTimestamp()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   }
 
   function downloadReportCsv() {
     if (!report) return;
-    const escapeCell = (val: string | number | boolean) => `"${String(val).replace(/"/g, '""')}"`;
     const metaRows = [
       ["HR ASM License Cleaner - Entzugsnachweis", "© Hans Richter 2026"],
+      ["Vorgang", report.mode === "SINGLE_APP_DISASSOCIATE" ? `Einzelentzug: ${report.targetAppName ?? report.targetAdamId}` : "Komplett-Reset (alle widerrufbaren Lizenzen)"],
       ["Organisation", report.connection.orgName ?? "-"],
       ["Standort", report.connection.locationName ?? "-"],
       ["Standort-ID", report.connection.locationId ?? "-"],
@@ -172,7 +505,7 @@ export default function HrAsmLicenseCleanerPage() {
       ["Freigegebene Lizenzen", report.totalFreedLicenses],
       ["Rest belegt", report.remainingAssignedLicenses],
       [],
-    ].map((cols) => cols.map(escapeCell).join(";"));
+    ].map((cols) => cols.map(escapeCsvCell).join(";"));
 
     const header = ["Adam-ID", "App / Inhalt", "Widerrufbar", "Gesamt", "Vorher belegt", "Entfernt", "Rest belegt"];
     const rows = report.diffs.map((r) =>
@@ -185,36 +518,61 @@ export default function HrAsmLicenseCleanerPage() {
         r.freedLicenses,
         r.assignedAfter,
       ]
-        .map(escapeCell)
+        .map(escapeCsvCell)
         .join(";")
     );
-    const csv = "\uFEFF" + [...metaRows, header.map(escapeCell).join(";"), ...rows].join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `HR-ASM-License-Cleaner-Nachweis-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerCsvDownload(`HR-ASM-License-Cleaner-Nachweis-${fileTimestamp()}.csv`, [
+      ...metaRows,
+      header.map(escapeCsvCell).join(";"),
+      ...rows,
+    ]);
   }
 
-  const filteredAssets = useMemo(() => {
+  const sortedAndFilteredAssets = useMemo(() => {
     if (!snapshot) return [];
     const q = search.trim().toLowerCase();
-    return snapshot.assets.filter((a) => {
+    const filtered = snapshot.assets.filter((a) => {
       if (onlyAssigned && a.assignedCount === 0) return false;
       if (!q) return true;
-      return a.name.toLowerCase().includes(q) || a.adamId.includes(q);
+      const matchesMeta = a.name.toLowerCase().includes(q) || a.adamId.includes(q);
+      const matchesDevice =
+        a.assignedSerialNumbers.some((sn) => sn.toLowerCase().includes(q)) ||
+        a.assignedClientUserIds.some((uid) => uid.toLowerCase().includes(q));
+      return matchesMeta || matchesDevice;
     });
-  }, [snapshot, search, onlyAssigned]);
+
+    const factor = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (sortField === "name") {
+        cmp = a.name.localeCompare(b.name, "de", { sensitivity: "base" });
+      } else if (sortField === "total") {
+        const va = a.isUnlimited ? Number.MAX_SAFE_INTEGER : a.totalCount;
+        const vb = b.isUnlimited ? Number.MAX_SAFE_INTEGER : b.totalCount;
+        cmp = va - vb;
+      } else if (sortField === "assigned") {
+        cmp = a.assignedCount - b.assignedCount;
+      } else if (sortField === "available") {
+        const va = a.isUnlimited ? Number.MAX_SAFE_INTEGER : a.availableCount;
+        const vb = b.isUnlimited ? Number.MAX_SAFE_INTEGER : b.availableCount;
+        cmp = va - vb;
+      } else if (sortField === "status") {
+        cmp = Number(a.isRevocable) - Number(b.isRevocable);
+      }
+
+      if (cmp !== 0) return cmp * factor;
+      return a.name.localeCompare(b.name, "de", { sensitivity: "base" });
+    });
+  }, [snapshot, search, onlyAssigned, sortField, sortDir]);
+
+  const busy = loadingInspect || loadingRevoke || disassociatingAdamId !== null;
 
   const canReset =
     Boolean(snapshot) &&
     (snapshot?.summary.activeAssignments ?? 0) > 0 &&
     mdmConfirmed &&
     confirmWord.trim().toUpperCase() === "RESET" &&
-    !loadingRevoke &&
-    !loadingInspect;
+    !busy;
 
   const conn = snapshot?.connection ?? null;
   const hasMdmBinding = Boolean(
@@ -252,14 +610,14 @@ export default function HrAsmLicenseCleanerPage() {
             <div className="flex items-center gap-2.5">
               <button
                 onClick={() => inspectToken(token, Boolean(report))}
-                disabled={loadingInspect || loadingRevoke}
+                disabled={busy}
                 className="px-4 py-2 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 disabled:opacity-50 text-sm font-medium text-sky-300 border border-sky-500/40 transition cursor-pointer"
               >
                 {loadingInspect ? "Lade von Apple..." : "Stand neu abrufen"}
               </button>
               <button
                 onClick={clearSession}
-                disabled={loadingInspect || loadingRevoke}
+                disabled={busy}
                 className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-sm font-medium text-slate-300 border border-slate-700 transition cursor-pointer"
               >
                 Token leeren
@@ -267,6 +625,86 @@ export default function HrAsmLicenseCleanerPage() {
             </div>
           )}
         </header>
+
+        {/* Büro-LAN Link-Leiste */}
+        {networkInfo && (
+          <section
+            className={`no-print rounded-xl border px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+              networkInfo.lanMode
+                ? "border-emerald-500/35 bg-emerald-950/20"
+                : "border-slate-800 bg-slate-900/50"
+            }`}
+          >
+            {networkInfo.lanMode ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 font-semibold">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    Büro-LAN aktiv
+                  </span>
+                  <span className="text-slate-300">
+                    Link zum Teilen im Büro:
+                  </span>
+                  {networkInfo.adapters.length > 1 ? (
+                    <select
+                      value={selectedLanUrl}
+                      onChange={(e) => setSelectedLanUrl(e.target.value)}
+                      className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-700 text-sky-300 font-mono text-xs focus:outline-none focus:border-sky-400"
+                    >
+                      {networkInfo.adapters.map((ad) => (
+                        <option key={ad.url} value={ad.url}>
+                          {ad.url} ({ad.name})
+                        </option>
+                      ))}
+                      <option value={networkInfo.hostnameUrl}>
+                        {networkInfo.hostnameUrl} (PC-Name)
+                      </option>
+                    </select>
+                  ) : (
+                    <code className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-sky-300 font-mono select-all">
+                      {selectedLanUrl || networkInfo.hostnameUrl}
+                    </code>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyShareUrl(selectedLanUrl || networkInfo.hostnameUrl)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition cursor-pointer"
+                  >
+                    {copiedUrl === (selectedLanUrl || networkInfo.hostnameUrl)
+                      ? "Link kopiert ✓"
+                      : "Büro-Link kopieren"}
+                  </button>
+                  {selectedLanUrl && selectedLanUrl !== networkInfo.hostnameUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyShareUrl(networkInfo.hostnameUrl)}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 border border-slate-700 transition cursor-pointer"
+                      title={`Hostname-Link kopieren: ${networkInfo.hostnameUrl}`}
+                    >
+                      {copiedUrl === networkInfo.hostnameUrl ? "PC-Link kopiert ✓" : "PC-Name-Link"}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 w-full text-xs text-slate-400">
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-medium">
+                    Nur lokal (127.0.0.1)
+                  </span>
+                  <span>
+                    Nur auf diesem PC erreichbar. Zum Teilen im Büro starte{" "}
+                    <code className="text-sky-300">start-buero-lan.bat</code> (Desktop-Icon{" "}
+                    <strong className="text-slate-200">HR ASM License Cleaner (LAN)</strong>).
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Token Upload / Drag & Drop */}
         <section
@@ -321,7 +759,7 @@ export default function HrAsmLicenseCleanerPage() {
         {/* Ladeanzeige */}
         {loadingInspect && !snapshot && (
           <div className="no-print rounded-xl border border-slate-800 bg-slate-900 p-8 text-center text-slate-300">
-            Verbinde mit Apple VPP-API v2 und lese Token-Verbindung, MDM-Kontext, Lizenzen sowie App-Namen aus...
+            Verbinde mit Apple VPP-API v2 und lese Token-Verbindung, MDM-Kontext, Lizenzen, Seriennummern sowie App-Namen aus...
           </div>
         )}
 
@@ -351,7 +789,6 @@ export default function HrAsmLicenseCleanerPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-                {/* Karte 1: ASM Organisation & Standort */}
                 <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5 print-card">
                   <div className="text-[11px] uppercase tracking-wider text-sky-400 font-semibold">
                     Apple School Manager
@@ -365,7 +802,6 @@ export default function HrAsmLicenseCleanerPage() {
                   {conn.defaultPlatform && <InfoRow label="Plattform" value={conn.defaultPlatform} />}
                 </div>
 
-                {/* Karte 2: Verbundenes MDM & Client-Context */}
                 <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5 print-card">
                   <div className="text-[11px] uppercase tracking-wider text-amber-400 font-semibold">
                     Verbundenes MDM
@@ -389,7 +825,6 @@ export default function HrAsmLicenseCleanerPage() {
                   )}
                 </div>
 
-                {/* Karte 3: Sync & Webhooks */}
                 <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5 print-card">
                   <div className="text-[11px] uppercase tracking-wider text-purple-400 font-semibold">
                     MDM-Sync &amp; Webhooks
@@ -410,7 +845,6 @@ export default function HrAsmLicenseCleanerPage() {
                   )}
                 </div>
 
-                {/* Karte 4: Token-Status & Laufzeit */}
                 <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5 print-card">
                   <div className="text-[11px] uppercase tracking-wider text-emerald-400 font-semibold">
                     Token-Status
@@ -435,7 +869,6 @@ export default function HrAsmLicenseCleanerPage() {
                 </div>
               </div>
 
-              {/* Ausklappbare Rohdaten aus /client/config */}
               {conn.rawClientConfig && (
                 <details className="no-print text-xs text-slate-400">
                   <summary className="cursor-pointer hover:text-slate-200 font-medium">
@@ -450,7 +883,7 @@ export default function HrAsmLicenseCleanerPage() {
 
             {/* 2. LIZENZ-KENNZAHLEN (KPIs) */}
             <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-3 print-card">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <h2 className="text-base font-bold text-slate-100 print-strong">
                   Lizenzbestand im Token
                 </h2>
@@ -507,7 +940,7 @@ export default function HrAsmLicenseCleanerPage() {
               </div>
             </section>
 
-            {/* 3. OFFIZIELLE BESTÄTIGUNGS-KARTE & ENTZUGSPROTOKOLL (nach Reset) */}
+            {/* 3. OFFIZIELLE BESTÄTIGUNGS-KARTE & ENTZUGSPROTOKOLL (nach Komplett-Reset ODER Einzelentzug) */}
             {report && (
               <section
                 className={`rounded-xl border p-5 space-y-4 print-card ${
@@ -516,7 +949,6 @@ export default function HrAsmLicenseCleanerPage() {
                     : "border-emerald-500/50 bg-emerald-950/20"
                 }`}
               >
-                {/* Verifizierungs-Banner */}
                 <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
                   <div className="flex items-start gap-3">
                     <div
@@ -536,35 +968,37 @@ export default function HrAsmLicenseCleanerPage() {
                             : "text-emerald-300 print-accent-green"
                         }`}
                       >
-                        {report.verificationStatus === "CLEAN" &&
-                          "Bestätigt: Alle Lizenzen wurden vollständig entzogen (0 aktiv)"}
-                        {report.verificationStatus === "CLEAN_EXCEPT_IRREVOCABLE" &&
-                          "Bestätigt: Alle widerrufbaren Lizenzen wurden vollständig entzogen"}
-                        {report.verificationStatus === "PENDING_OR_REMAINING" &&
-                          "Entzug an Apple übermittelt – Restbestand wird noch geprüft"}
+                        {report.mode === "SINGLE_APP_DISASSOCIATE"
+                          ? report.verificationStatus === "CLEAN"
+                            ? `Bestätigt: Einzellizenzen für „${report.targetAppName ?? report.targetAdamId}“ erfolgreich entzogen`
+                            : `Einzelentzug für „${report.targetAppName ?? report.targetAdamId}“ übermittelt – Zähler wird geprüft`
+                          : report.verificationStatus === "CLEAN"
+                            ? "Bestätigt: Alle Lizenzen wurden vollständig entzogen (0 aktiv)"
+                            : report.verificationStatus === "CLEAN_EXCEPT_IRREVOCABLE"
+                              ? "Bestätigt: Alle widerrufbaren Lizenzen wurden vollständig entzogen"
+                              : "Entzug an Apple übermittelt – Restbestand wird noch geprüft"}
                       </h2>
                       <p className="text-xs text-slate-300 print-muted mt-1">
                         Ausgeführt: <strong>{formatDate(report.executedAt)}</strong> • Letzte Apple-Prüfung:{" "}
                         <strong>{formatDate(report.verifiedAt)}</strong> •{" "}
-                        <strong>{formatNumber(report.totalFreedLicenses)}</strong> von{" "}
-                        <strong>{formatNumber(report.totalAssignedBefore)}</strong> Lizenzen freigegeben •{" "}
+                        <strong>{formatNumber(report.totalFreedLicenses)}</strong> Lizenzen freigegeben •{" "}
                         <strong>{report.revokedSerialNumbers.length}</strong> Seriennummern &amp;{" "}
-                        <strong>{report.revokedClientUserIds.length}</strong> User-IDs entkoppelt
+                        <strong>{report.revokedClientUserIds.length}</strong> User-IDs bearbeitet
                       </p>
-                      {report.verificationStatus === "CLEAN_EXCEPT_IRREVOCABLE" && (
-                        <p className="text-xs text-emerald-200/90 print-muted mt-1">
-                          Die verbleibenden {report.remainingIrrevocableLicenses} Zuweisung(en) sind laut Apple dauerhaft nicht widerrufbar (z. B. gekaufte eBooks). Alle widerrufbaren App-Lizenzen stehen auf 0.
-                        </p>
-                      )}
+                      {report.mode === "FULL_REVOKE" &&
+                        report.verificationStatus === "CLEAN_EXCEPT_IRREVOCABLE" && (
+                          <p className="text-xs text-emerald-200/90 print-muted mt-1">
+                            Die verbleibenden {report.remainingIrrevocableLicenses} Zuweisung(en) sind laut Apple dauerhaft nicht widerrufbar (z. B. gekaufte eBooks). Alle widerrufbaren App-Lizenzen stehen auf 0.
+                          </p>
+                        )}
                       {report.verificationStatus === "PENDING_OR_REMAINING" && (
                         <p className="text-xs text-amber-200 print-muted mt-1">
-                          Es erscheinen noch {report.remainingRevocableLicenses} widerrufbare Zuweisung(en). Apple aktualisiert die Zähler bei größeren Mengen oft 1–2 Minuten verzögert — oder ein verbundenes MDM hat sie sofort neu zugewiesen. Klicke rechts auf „Erneut verifizieren“.
+                          Apple aktualisiert die Zähler bei größeren Mengen gelegentlich 1–2 Minuten verzögert — oder ein verbundenes MDM hat die Lizenz direkt neu zugewiesen. Klicke rechts auf „Erneut verifizieren“.
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {/* Aktionsbuttons */}
                   <div className="no-print flex flex-wrap gap-2 shrink-0">
                     {report.verificationStatus === "PENDING_OR_REMAINING" && (
                       <button
@@ -596,7 +1030,6 @@ export default function HrAsmLicenseCleanerPage() {
                   </div>
                 </div>
 
-                {/* Apple Event-Quittungen */}
                 <div className="flex flex-wrap gap-2">
                   {report.batches.map((b, idx) => (
                     <span
@@ -613,7 +1046,6 @@ export default function HrAsmLicenseCleanerPage() {
                   ))}
                 </div>
 
-                {/* Diff-Tabelle: Vorher vs. Nachher */}
                 {report.diffs.length > 0 && (
                   <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60 print-card">
                     <table className="w-full text-sm text-left print-table">
@@ -689,7 +1121,7 @@ export default function HrAsmLicenseCleanerPage() {
               </section>
             )}
 
-            {/* 4. RESET-AKTION (nur am Bildschirm) */}
+            {/* 4. KOMPLETT-RESET (nur am Bildschirm) */}
             <section className="no-print rounded-xl border border-red-500/30 bg-red-950/15 p-5 space-y-4">
               <div>
                 <h2 className="text-base font-bold text-red-300">
@@ -701,7 +1133,7 @@ export default function HrAsmLicenseCleanerPage() {
                   <strong>{snapshot.summary.uniqueClientUserIds}</strong> User-IDs.
                   {hasMdmBinding
                     ? ` Achtung: Dieser Token ist aktuell noch mit ${conn.detectedMdmLabel ?? conn.mdmName ?? "einem MDM"} verbunden — entferne dort vorher aktive App-Richtlinien/Auto-Deployments, sonst weist das MDM beim nächsten Sync erneut zu.`
-                    : " Danach prüft das Tool den Token-Stand automatisch erneut bei Apple und erstellt den Bestätigungsnachweis."}
+                    : " Für den gezielten Entzug einzelner Apps klicke einfach unten auf die gewünschte App in der Tabelle."}
                 </p>
               </div>
 
@@ -747,104 +1179,429 @@ export default function HrAsmLicenseCleanerPage() {
               )}
             </section>
 
-            {/* 5. AKTUELLE APP- & LIZENZ-ÜBERSICHT (nur am Bildschirm) */}
+            {/* 5. AKTUELLE APP- & LIZENZ-ÜBERSICHT (Sortierbar, Klickbar für Geräte-Details & Einzelentzug, CSV-Export) */}
             <section className="no-print rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h2 className="text-base font-bold">
-                  Alle Apps &amp; Lizenzen im Token ({filteredAssets.length} von {snapshot.assets.length})
-                </h2>
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={onlyAssigned}
-                      onChange={(e) => setOnlyAssigned(e.target.checked)}
-                      className="accent-sky-500"
-                    />
-                    Nur verwendete Apps zeigen
-                  </label>
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="App oder Adam-ID suchen..."
-                    className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs focus:outline-none focus:border-sky-400"
-                  />
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold">
+                    Alle Apps &amp; Lizenzen im Token ({sortedAndFilteredAssets.length} von {snapshot.assets.length})
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Spaltenköpfe zum Sortieren anklicken • Auf eine App klicken, um zugewiesene Seriennummern anzuzeigen oder einzelne App-Lizenzen zu entziehen
+                  </p>
                 </div>
+
+                {/* CSV-Exporte der aktuellen Belegung */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={downloadAssignmentsCsv}
+                    disabled={snapshot.summary.activeAssignments === 0}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-40 text-xs font-semibold text-emerald-300 border border-emerald-500/40 transition cursor-pointer"
+                  >
+                    CSV: Zuweisungen (App ↔ Seriennummer)
+                  </button>
+                  <button
+                    onClick={downloadInventoryCsv}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 border border-slate-700 transition cursor-pointer"
+                  >
+                    CSV: Lizenzbestand
+                  </button>
+                </div>
+              </div>
+
+              {/* Filterleiste */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyAssigned}
+                    onChange={(e) => setOnlyAssigned(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  Nur verwendete Apps zeigen
+                </label>
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="App, Adam-ID oder Seriennummer suchen..."
+                  className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs focus:outline-none focus:border-sky-400 sm:w-80"
+                />
               </div>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-left">
-                  <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+                  <thead className="text-xs uppercase text-slate-400 border-b border-slate-800 select-none">
                     <tr>
-                      <th className="py-2.5 px-3">App / Inhalt</th>
-                      <th className="py-2.5 px-3 text-right">Gesamt</th>
-                      <th className="py-2.5 px-3 text-right">Verwendet</th>
-                      <th className="py-2.5 px-3 text-right">Frei</th>
-                      <th className="py-2.5 px-3 text-right">Status</th>
+                      <SortableTh
+                        label="App / Inhalt"
+                        field="name"
+                        activeField={sortField}
+                        dir={sortDir}
+                        onSort={toggleSort}
+                        align="left"
+                      />
+                      <SortableTh
+                        label="Gesamt"
+                        field="total"
+                        activeField={sortField}
+                        dir={sortDir}
+                        onSort={toggleSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label="Verwendet"
+                        field="assigned"
+                        activeField={sortField}
+                        dir={sortDir}
+                        onSort={toggleSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label="Frei"
+                        field="available"
+                        activeField={sortField}
+                        dir={sortDir}
+                        onSort={toggleSort}
+                        align="right"
+                      />
+                      <SortableTh
+                        label="Status"
+                        field="status"
+                        activeField={sortField}
+                        dir={sortDir}
+                        onSort={toggleSort}
+                        align="right"
+                      />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {filteredAssets.length === 0 ? (
+                    {sortedAndFilteredAssets.length === 0 ? (
                       <tr>
                         <td colSpan={5} className="py-6 text-center text-slate-400 text-xs">
                           Keine passenden Einträge gefunden.
                         </td>
                       </tr>
                     ) : (
-                      filteredAssets.map((asset) => (
-                        <tr key={asset.adamId} className="hover:bg-slate-800/40">
-                          <td className="py-2.5 px-3 flex items-center gap-3">
-                            {asset.artworkUrl ? (
-                              <img
-                                src={asset.artworkUrl}
-                                alt=""
-                                referrerPolicy="no-referrer"
-                                className="w-8 h-8 rounded-lg shrink-0"
-                              />
-                            ) : (
-                              <div className="w-8 h-8 rounded-lg bg-slate-800 shrink-0" />
-                            )}
-                            <div>
-                              <div className="font-medium text-slate-100">{asset.name}</div>
-                              <div className="text-xs text-slate-500">
-                                ID: {asset.adamId} • {asset.productType}
-                                {asset.isUnlimited ? " • Unbegrenzt" : ""}
-                              </div>
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-slate-300">
-                            {asset.isUnlimited ? (
-                              <span className="text-sky-300 font-medium">∞ Unbegrenzt</span>
-                            ) : (
-                              formatNumber(asset.totalCount)
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-semibold">
-                            <span
-                              className={
-                                asset.assignedCount > 0 ? "text-amber-400" : "text-slate-500"
-                              }
+                      sortedAndFilteredAssets.map((asset) => {
+                        const isExpanded = expandedAdamId === asset.adamId;
+                        const isDisassociating = disassociatingAdamId === asset.adamId;
+                        const totalAssignedEntries =
+                          asset.assignedSerialNumbers.length + asset.assignedClientUserIds.length;
+
+                        const dq = deviceSearch.trim().toLowerCase();
+                        const visibleSerials = dq
+                          ? asset.assignedSerialNumbers.filter((sn) => sn.toLowerCase().includes(dq))
+                          : asset.assignedSerialNumbers;
+                        const visibleUsers = dq
+                          ? asset.assignedClientUserIds.filter((uid) => uid.toLowerCase().includes(dq))
+                          : asset.assignedClientUserIds;
+
+                        const selectedCount = selectedSerials.length + selectedUserIds.length;
+
+                        return (
+                          <Fragment key={asset.adamId}>
+                            <tr
+                              onClick={() => toggleExpandAsset(asset)}
+                              className={`cursor-pointer transition ${
+                                isExpanded ? "bg-sky-950/35" : "hover:bg-slate-800/45"
+                              }`}
                             >
-                              {formatNumber(asset.assignedCount)}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-emerald-400">
-                            {asset.isUnlimited ? "∞" : formatNumber(asset.availableCount)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right text-xs">
-                            {asset.isRevocable ? (
-                              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                                Widerrufbar
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/30">
-                                Nicht widerrufbar
-                              </span>
+                              <td className="py-2.5 px-3">
+                                <div className="flex items-center gap-3">
+                                  <span
+                                    className={`text-xs w-4 text-center transition-transform ${
+                                      isExpanded ? "text-sky-400 rotate-90" : "text-slate-500"
+                                    }`}
+                                  >
+                                    ▸
+                                  </span>
+                                  {asset.artworkUrl ? (
+                                    <img
+                                      src={asset.artworkUrl}
+                                      alt=""
+                                      referrerPolicy="no-referrer"
+                                      className="w-8 h-8 rounded-lg shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-8 h-8 rounded-lg bg-slate-800 shrink-0" />
+                                  )}
+                                  <div>
+                                    <div className="font-medium text-slate-100">{asset.name}</div>
+                                    <div className="text-xs text-slate-500">
+                                      ID: {asset.adamId} • {asset.productType}
+                                      {asset.isUnlimited ? " • Unbegrenzt" : ""}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-300">
+                                {asset.isUnlimited ? (
+                                  <span className="text-sky-300 font-medium">∞ Unbegrenzt</span>
+                                ) : (
+                                  formatNumber(asset.totalCount)
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-semibold">
+                                <span
+                                  className={
+                                    asset.assignedCount > 0 ? "text-amber-400" : "text-slate-500"
+                                  }
+                                >
+                                  {formatNumber(asset.assignedCount)}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-emerald-400">
+                                {asset.isUnlimited ? "∞" : formatNumber(asset.availableCount)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-xs">
+                                {asset.isRevocable ? (
+                                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                                    Widerrufbar
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/30">
+                                    Nicht widerrufbar
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+
+                            {/* Aufgeklappter Geräte- & Einzelentzugs-Bereich */}
+                            {isExpanded && (
+                              <tr className="bg-slate-950/85">
+                                <td colSpan={5} className="p-4 border-t border-sky-500/20">
+                                  <div className="space-y-4">
+                                    {/* Kopfzeile Detailansicht */}
+                                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                      <div>
+                                        <div className="text-sm font-semibold text-sky-300">
+                                          Zugewiesene Geräte &amp; Benutzer für „{asset.name}“
+                                        </div>
+                                        <div className="text-xs text-slate-400 mt-0.5">
+                                          {asset.assignedSerialNumbers.length} Seriennummer(n) •{" "}
+                                          {asset.assignedClientUserIds.length} Benutzer-ID(s) • Pricing:{" "}
+                                          <code className="text-slate-300">{asset.pricingParam}</code>
+                                        </div>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        {totalAssignedEntries > 0 && (
+                                          <>
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                downloadSingleAppCsv(asset);
+                                              }}
+                                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700 transition cursor-pointer"
+                                            >
+                                              Geräte als CSV
+                                            </button>
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setConfirmSingleAction(null);
+                                                setSelectedSerials(asset.assignedSerialNumbers);
+                                                setSelectedUserIds(asset.assignedClientUserIds);
+                                              }}
+                                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 border border-slate-700 transition cursor-pointer"
+                                            >
+                                              Alle auswählen
+                                            </button>
+                                            {selectedCount > 0 && (
+                                              <button
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setConfirmSingleAction(null);
+                                                  setSelectedSerials([]);
+                                                  setSelectedUserIds([]);
+                                                }}
+                                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-400 border border-slate-700 transition cursor-pointer"
+                                              >
+                                                Auswahl leeren
+                                              </button>
+                                            )}
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {totalAssignedEntries === 0 ? (
+                                      <div className="text-xs text-slate-400 py-2">
+                                        Diese App ist aktuell keinem Gerät und keinem Benutzer zugewiesen.
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {/* Seriennummern-Suche innerhalb der App bei vielen Geräten */}
+                                        {totalAssignedEntries > 8 && (
+                                          <input
+                                            type="text"
+                                            value={deviceSearch}
+                                            onClick={(e) => e.stopPropagation()}
+                                            onChange={(e) => setDeviceSearch(e.target.value)}
+                                            placeholder="Seriennummer oder Benutzer-ID in dieser App filtern..."
+                                            className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs focus:outline-none focus:border-sky-400 w-full sm:w-80"
+                                          />
+                                        )}
+
+                                        {/* Seriennummern-Liste */}
+                                        {visibleSerials.length > 0 && (
+                                          <div className="space-y-1.5">
+                                            <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                                              Geräte-Seriennummern ({visibleSerials.length})
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1">
+                                              {visibleSerials.map((sn) => {
+                                                const checked = selectedSerials.includes(sn);
+                                                return (
+                                                  <label
+                                                    key={sn}
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-mono cursor-pointer transition ${
+                                                      checked
+                                                        ? "border-red-500/60 bg-red-950/40 text-red-100"
+                                                        : "border-slate-800 bg-slate-900/90 text-slate-200 hover:border-slate-600"
+                                                    }`}
+                                                  >
+                                                    <input
+                                                      type="checkbox"
+                                                      checked={checked}
+                                                      disabled={!asset.isRevocable || busy}
+                                                      onChange={() => toggleSerialSelection(sn)}
+                                                      className="accent-red-500"
+                                                    />
+                                                    <span className="truncate" title={sn}>
+                                                      {sn}
+                                                    </span>
+                                                  </label>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        )}
+
+                                        {/* Benutzer-IDs Liste (falls vorhanden) */}
+                                        {visibleUsers.length > 0 && (
+                                          <div className="space-y-1.5">
+                                            <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                                              Benutzer-IDs ({visibleUsers.length})
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+                                              {visibleUsers.map((uid) => {
+                                                const checked = selectedUserIds.includes(uid);
+                                                return (
+                                                  <label
+                                                    key={uid}
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-mono cursor-pointer transition ${
+                                                      checked
+                                                        ? "border-red-500/60 bg-red-950/40 text-red-100"
+                                                        : "border-slate-800 bg-slate-900/90 text-slate-200 hover:border-slate-600"
+                                                    }`}
+                                                  >
+                                                    <input
+                                                      type="checkbox"
+                                                      checked={checked}
+                                                      disabled={!asset.isRevocable || busy}
+                                                      onChange={() => toggleUserSelection(uid)}
+                                                      className="accent-red-500"
+                                                    />
+                                                    <span className="truncate" title={uid}>
+                                                      {uid}
+                                                    </span>
+                                                  </label>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        )}
+
+                                        {/* Einzelentzugs-Aktionsleiste (POST /mdm/v2/assets/disassociate) */}
+                                        <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                          {!asset.isRevocable ? (
+                                            <span className="text-xs text-amber-300">
+                                              Diese Lizenz ist laut Apple nicht widerrufbar und kann nicht einzeln entzogen werden.
+                                            </span>
+                                          ) : confirmSingleAction ? (
+                                            <div className="flex flex-wrap items-center gap-2.5 w-full justify-between bg-red-950/40 border border-red-500/40 rounded-lg px-3.5 py-2.5">
+                                              <span className="text-xs text-red-200">
+                                                Wirklich{" "}
+                                                <strong>
+                                                  {confirmSingleAction === "all"
+                                                    ? `alle ${totalAssignedEntries} Lizenzen`
+                                                    : `${selectedCount} ausgewählte Lizenz(en)`}
+                                                </strong>{" "}
+                                                nur für <strong>„{asset.name}“</strong> über{" "}
+                                                <code>/assets/disassociate</code> entziehen? (Andere Apps auf den Geräten bleiben unberührt.)
+                                              </span>
+                                              <div className="flex items-center gap-2 shrink-0">
+                                                <button
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    void handleDisassociateSingleApp(asset, confirmSingleAction);
+                                                  }}
+                                                  disabled={busy}
+                                                  className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white transition cursor-pointer"
+                                                >
+                                                  Ja, jetzt entziehen
+                                                </button>
+                                                <button
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    setConfirmSingleAction(null);
+                                                  }}
+                                                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition cursor-pointer"
+                                                >
+                                                  Abbrechen
+                                                </button>
+                                              </div>
+                                            </div>
+                                          ) : (
+                                            <>
+                                              <span className="text-xs text-slate-400">
+                                                Gezielter Einzelentzug über{" "}
+                                                <code className="text-sky-300">POST /mdm/v2/assets/disassociate</code> — andere Apps auf diesen Geräten bleiben unberührt.
+                                              </span>
+                                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                {selectedCount > 0 && (
+                                                  <button
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setConfirmSingleAction("selected");
+                                                    }}
+                                                    disabled={busy}
+                                                    className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-xs font-semibold text-white transition cursor-pointer"
+                                                  >
+                                                    {isDisassociating
+                                                      ? "Entziehe..."
+                                                      : `Ausgewählte (${selectedCount}) entziehen`}
+                                                  </button>
+                                                )}
+                                                <button
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    setConfirmSingleAction("all");
+                                                  }}
+                                                  disabled={busy}
+                                                  className="px-3.5 py-1.5 rounded-lg bg-red-600/90 hover:bg-red-500 disabled:opacity-50 text-xs font-semibold text-white transition cursor-pointer"
+                                                >
+                                                  {isDisassociating
+                                                    ? "Entziehe bei Apple..."
+                                                    : `Alle ${totalAssignedEntries} Lizenzen dieser App entziehen`}
+                                                </button>
+                                              </div>
+                                            </>
+                                          )}
+                                        </div>
+                                      </>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
                             )}
-                          </td>
-                        </tr>
-                      ))
+                          </Fragment>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -854,6 +1611,40 @@ export default function HrAsmLicenseCleanerPage() {
         )}
       </div>
     </main>
+  );
+}
+
+function SortableTh({
+  label,
+  field,
+  activeField,
+  dir,
+  onSort,
+  align,
+}: {
+  label: string;
+  field: SortField;
+  activeField: SortField;
+  dir: SortDirection;
+  onSort: (field: SortField) => void;
+  align: "left" | "right";
+}) {
+  const isActive = activeField === field;
+  const arrow = isActive ? (dir === "asc" ? "▲" : "▼") : "⇅";
+
+  return (
+    <th className={`py-2.5 px-3 ${align === "right" ? "text-right" : "text-left"}`}>
+      <button
+        type="button"
+        onClick={() => onSort(field)}
+        className={`inline-flex items-center gap-1.5 uppercase tracking-wider font-semibold cursor-pointer transition ${
+          align === "right" ? "justify-end" : "justify-start"
+        } ${isActive ? "text-sky-400" : "text-slate-400 hover:text-slate-200"}`}
+      >
+        <span>{label}</span>
+        <span className={`text-[10px] ${isActive ? "text-sky-400" : "text-slate-600"}`}>{arrow}</span>
+      </button>
+    </th>
   );
 }
 

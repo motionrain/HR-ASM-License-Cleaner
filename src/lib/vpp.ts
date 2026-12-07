@@ -1,4 +1,4 @@
-// HR ASM License Cleaner – Apple VPP API v2 Client
+// HR ASM License Cleaner – Apple VPP API v2 Client (v1.1)
 // © Hans Richter 2026 – Alle Rechte vorbehalten (Kontakt: hgr3dsm@googlemail.com)
 
 import { createHash } from "crypto";
@@ -48,6 +48,8 @@ export interface VppAssetView {
   isUnlimited: boolean;
   isRevocable: boolean;
   deviceAssignable: boolean;
+  assignedSerialNumbers: string[];
+  assignedClientUserIds: string[];
 }
 
 export interface VppSnapshot {
@@ -57,6 +59,9 @@ export interface VppSnapshot {
   limits: {
     maxRevokeSerialNumbers: number;
     maxRevokeClientUserIds: number;
+    maxDisassociateSerialNumbers: number;
+    maxDisassociateClientUserIds: number;
+    maxManageAssets: number;
   };
   summary: {
     assetCount: number;
@@ -97,8 +102,12 @@ export interface AssetDiffRow {
 }
 
 export type VerificationStatus = "CLEAN" | "CLEAN_EXCEPT_IRREVOCABLE" | "PENDING_OR_REMAINING";
+export type RevokeOperationMode = "FULL_REVOKE" | "SINGLE_APP_DISASSOCIATE";
 
 export interface RevokeReport {
+  mode: RevokeOperationMode;
+  targetAppName: string | null;
+  targetAdamId: string | null;
   executedAt: string;
   verifiedAt: string;
   connection: VppConnectionInfo;
@@ -115,6 +124,13 @@ export interface RevokeReport {
   diffs: AssetDiffRow[];
   beforeAssignedMap: Record<string, number>;
   afterSnapshot: VppSnapshot;
+}
+
+export interface DisassociateSingleAppInput {
+  adamId: string;
+  pricingParam?: string;
+  serialNumbers?: string[];
+  clientUserIds?: string[];
 }
 
 interface RawClientConfigResponse {
@@ -160,8 +176,16 @@ interface RawAssetsResponse {
   tokenExpirationDate?: string;
 }
 
+interface RawAssignmentItem {
+  adamId?: string;
+  adamIdStr?: string;
+  pricingParam?: string;
+  serialNumber?: string;
+  clientUserId?: string;
+}
+
 interface RawAssignmentsResponse {
-  assignments?: Array<{ serialNumber?: string; clientUserId?: string }>;
+  assignments?: RawAssignmentItem[];
   nextPageIndex?: number | null;
 }
 
@@ -346,13 +370,28 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
   const tokenFingerprint = computeTokenFingerprint(token);
 
   const serviceCfg: {
-    limits?: { maxRevokeSerialNumbers?: number; maxRevokeClientUserIds?: number };
+    limits?: {
+      maxRevokeSerialNumbers?: number;
+      maxRevokeClientUserIds?: number;
+      maxSerialNumbers?: number;
+      maxClientUserIds?: number;
+      maxAssets?: number;
+    };
   } = await vppRequest<{
-    limits?: { maxRevokeSerialNumbers?: number; maxRevokeClientUserIds?: number };
+    limits?: {
+      maxRevokeSerialNumbers?: number;
+      maxRevokeClientUserIds?: number;
+      maxSerialNumbers?: number;
+      maxClientUserIds?: number;
+      maxAssets?: number;
+    };
   }>(token, "GET", "/service/config");
 
   const maxRevokeSerialNumbers = Number(serviceCfg.limits?.maxRevokeSerialNumbers ?? 1000);
   const maxRevokeClientUserIds = Number(serviceCfg.limits?.maxRevokeClientUserIds ?? 1000);
+  const maxDisassociateSerialNumbers = Number(serviceCfg.limits?.maxSerialNumbers ?? 1000);
+  const maxDisassociateClientUserIds = Number(serviceCfg.limits?.maxClientUserIds ?? 1000);
+  const maxManageAssets = Number(serviceCfg.limits?.maxAssets ?? 25);
 
   let locationName: string | null = null;
   let locationId: string | null = null;
@@ -435,6 +474,8 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
 
   const serialSet = new Set<string>();
   const userSet = new Set<string>();
+  const serialsByAdamId = new Map<string, Set<string>>();
+  const usersByAdamId = new Map<string, Set<string>>();
   let activeAssignments = 0;
   let assignPage: number | null = 0;
 
@@ -451,8 +492,29 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
     const list = resp.assignments ?? [];
     activeAssignments += list.length;
     for (const item of list) {
-      if (item.serialNumber) serialSet.add(item.serialNumber);
-      if (item.clientUserId) userSet.add(item.clientUserId);
+      const itemAdamId = String(item.adamId ?? item.adamIdStr ?? "");
+      if (item.serialNumber) {
+        serialSet.add(item.serialNumber);
+        if (itemAdamId) {
+          let set = serialsByAdamId.get(itemAdamId);
+          if (!set) {
+            set = new Set<string>();
+            serialsByAdamId.set(itemAdamId, set);
+          }
+          set.add(item.serialNumber);
+        }
+      }
+      if (item.clientUserId) {
+        userSet.add(item.clientUserId);
+        if (itemAdamId) {
+          let set = usersByAdamId.get(itemAdamId);
+          if (!set) {
+            set = new Set<string>();
+            usersByAdamId.set(itemAdamId, set);
+          }
+          set.add(item.clientUserId);
+        }
+      }
     }
 
     assignPage =
@@ -485,6 +547,9 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
               ? !a.isIrrevocable
               : true;
 
+      const assignedSerialNumbers = Array.from(serialsByAdamId.get(adamId) ?? []).sort();
+      const assignedClientUserIds = Array.from(usersByAdamId.get(adamId) ?? []).sort();
+
       return {
         adamId,
         name: meta?.name ?? `App / Inhalt (${adamId})`,
@@ -498,9 +563,11 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
         isUnlimited,
         isRevocable,
         deviceAssignable: Boolean(a.deviceAssignable ?? true),
+        assignedSerialNumbers,
+        assignedClientUserIds,
       };
     })
-    .sort((a, b) => b.assignedCount - a.assignedCount || a.name.localeCompare(b.name));
+    .sort((a, b) => b.assignedCount - a.assignedCount || a.name.localeCompare(b.name, "de"));
 
   const summary = assets.reduce(
     (acc, a) => {
@@ -571,6 +638,9 @@ export async function fetchVppSnapshot(rawToken: string): Promise<VppSnapshot> {
     limits: {
       maxRevokeSerialNumbers,
       maxRevokeClientUserIds,
+      maxDisassociateSerialNumbers,
+      maxDisassociateClientUserIds,
+      maxManageAssets,
     },
     summary,
     assets,
@@ -671,7 +741,7 @@ export async function revokeAllVppLicenses(rawToken: string): Promise<RevokeRepo
         freedLicenses: Math.max(0, beforeAsset.assignedCount - assignedAfter),
       };
     })
-    .sort((a, b) => b.freedLicenses - a.freedLicenses || a.name.localeCompare(b.name));
+    .sort((a, b) => b.freedLicenses - a.freedLicenses || a.name.localeCompare(b.name, "de"));
 
   const totalFreedLicenses = diffs.reduce((sum, d) => sum + d.freedLicenses, 0);
   const allBatchesComplete =
@@ -680,6 +750,9 @@ export async function revokeAllVppLicenses(rawToken: string): Promise<RevokeRepo
   const nowIso = new Date().toISOString();
 
   return {
+    mode: "FULL_REVOKE",
+    targetAppName: null,
+    targetAdamId: null,
     executedAt: nowIso,
     verifiedAt: after.fetchedAt,
     connection: after.connection,
@@ -695,6 +768,136 @@ export async function revokeAllVppLicenses(rawToken: string): Promise<RevokeRepo
     remainingIrrevocableLicenses: after.summary.irrevocableAssignedCount,
     diffs,
     beforeAssignedMap,
+    afterSnapshot: after,
+  };
+}
+
+export async function disassociateSingleAppLicenses(
+  rawToken: string,
+  input: DisassociateSingleAppInput
+): Promise<RevokeReport> {
+  const token = rawToken.trim();
+  const adamId = input.adamId.trim();
+  if (!adamId) {
+    throw new Error("Keine gültige Adam-ID angegeben.");
+  }
+
+  const before = await fetchVppSnapshot(token);
+  const targetAsset = before.assets.find((a) => a.adamId === adamId);
+  if (!targetAsset) {
+    throw new Error(`App mit Adam-ID ${adamId} wurde im Token nicht gefunden.`);
+  }
+  if (!targetAsset.isRevocable) {
+    throw new Error(`„${targetAsset.name}“ ist laut Apple nicht widerrufbar.`);
+  }
+
+  const pricingParam = input.pricingParam?.trim() || targetAsset.pricingParam || "STDQ";
+
+  // Falls keine explizite Teilmenge übergeben wurde, alle aktuellen Zuweisungen dieser App entziehen
+  const targetSerials =
+    input.serialNumbers !== undefined
+      ? Array.from(new Set(input.serialNumbers.filter(Boolean))).sort()
+      : targetAsset.assignedSerialNumbers;
+
+  const targetUsers =
+    input.clientUserIds !== undefined
+      ? Array.from(new Set(input.clientUserIds.filter(Boolean))).sort()
+      : targetAsset.assignedClientUserIds;
+
+  if (targetSerials.length === 0 && targetUsers.length === 0) {
+    throw new Error(`Für „${targetAsset.name}“ wurden keine aktiven Seriennummern oder Benutzer-IDs ausgewählt.`);
+  }
+
+  const batches: RevokeBatchResult[] = [];
+  const assetPayload = [{ adamId, pricingParam }];
+
+  const sendDisassociateBatches = async (
+    field: "serialNumbers" | "clientUserIds",
+    values: string[],
+    batchSize: number
+  ) => {
+    for (let i = 0; i < values.length; i += batchSize) {
+      const chunk = values.slice(i, i + batchSize);
+      const resp: { eventId?: string } = await vppRequest<{ eventId?: string }>(
+        token,
+        "POST",
+        "/assets/disassociate",
+        undefined,
+        {
+          assets: assetPayload,
+          [field]: chunk,
+        }
+      );
+      const eventId = resp.eventId ?? null;
+      const status = eventId ? await pollEventStatus(token, eventId) : "OK";
+      batches.push({ type: field, count: chunk.length, eventId, status });
+      await sleep(400);
+    }
+  };
+
+  if (targetSerials.length > 0) {
+    await sendDisassociateBatches(
+      "serialNumbers",
+      targetSerials,
+      before.limits.maxDisassociateSerialNumbers
+    );
+  }
+  if (targetUsers.length > 0) {
+    await sendDisassociateBatches(
+      "clientUserIds",
+      targetUsers,
+      before.limits.maxDisassociateClientUserIds
+    );
+  }
+
+  if (batches.length > 0) {
+    await sleep(2500);
+  }
+
+  const after = await fetchVppSnapshot(token);
+  const afterAsset = after.assets.find((a) => a.adamId === adamId);
+  const assignedAfter = afterAsset?.assignedCount ?? 0;
+  const freed = Math.max(0, targetAsset.assignedCount - assignedAfter);
+  const requestedCount = targetSerials.length + targetUsers.length;
+  const expectedRemaining = Math.max(0, targetAsset.assignedCount - requestedCount);
+
+  const singleDiff: AssetDiffRow = {
+    adamId: targetAsset.adamId,
+    name: targetAsset.name,
+    artworkUrl: targetAsset.artworkUrl,
+    isRevocable: targetAsset.isRevocable,
+    isUnlimited: targetAsset.isUnlimited,
+    totalCount: targetAsset.totalCount,
+    assignedBefore: targetAsset.assignedCount,
+    assignedAfter,
+    freedLicenses: freed,
+  };
+
+  const allBatchesComplete =
+    batches.length > 0 && batches.every((b) => b.status === "COMPLETE" || b.status === "OK");
+
+  const verificationStatus: VerificationStatus =
+    allBatchesComplete && assignedAfter <= expectedRemaining ? "CLEAN" : "PENDING_OR_REMAINING";
+
+  return {
+    mode: "SINGLE_APP_DISASSOCIATE",
+    targetAppName: targetAsset.name,
+    targetAdamId: targetAsset.adamId,
+    executedAt: new Date().toISOString(),
+    verifiedAt: after.fetchedAt,
+    connection: after.connection,
+    batches,
+    allBatchesComplete,
+    verificationStatus,
+    revokedSerialNumbers: targetSerials,
+    revokedClientUserIds: targetUsers,
+    totalAssignedBefore: requestedCount,
+    totalFreedLicenses: freed,
+    remainingAssignedLicenses: assignedAfter,
+    remainingRevocableLicenses: assignedAfter,
+    remainingIrrevocableLicenses: 0,
+    diffs: [singleDiff],
+    beforeAssignedMap: { [targetAsset.adamId]: targetAsset.assignedCount },
     afterSnapshot: after,
   };
 }

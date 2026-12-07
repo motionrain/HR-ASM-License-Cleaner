@@ -27,7 +27,7 @@ export default function RootLayout({
           <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 print-muted">
             <div className="flex items-center gap-2">
               <img src="/icon.svg" alt="" className="w-4 h-4 rounded" />
-              <span className="font-medium text-slate-400 print-strong">HR ASM License Cleaner v1.0</span>
+              <span className="font-medium text-slate-400 print-strong">HR ASM License Cleaner v1.2</span>
               <span>•</span>
               <span>Lokales Apple VPP API v2 Tool</span>
             </div>

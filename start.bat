@@ -1,11 +1,12 @@
 @echo off
 setlocal
 chcp 65001 >nul
-title HR ASM License Cleaner (http://localhost:3145)
+title HR ASM License Cleaner (http://localhost:3145 - Nur lokal)
 
 cd /d "%~dp0"
 set "INSTALL_DIR=%~dp0"
 set "PORT=3145"
+set "HR_LAN_MODE=0"
 set "URL=http://localhost:%PORT%"
 
 where node >nul 2>&1
@@ -17,7 +18,7 @@ if exist "%LOCALAPPDATA%\Programs\nodejs\node.exe" set "PATH=%PATH%;%LOCALAPPDAT
 if not exist "%INSTALL_DIR%.next\BUILD_ID" goto :NOT_INSTALLED
 if not exist "%INSTALL_DIR%node_modules\.bin\next.cmd" goto :NOT_INSTALLED
 
-netstat -ano | findstr /R /C:"127\.0\.0\.1:%PORT% .*LISTENING" >nul 2>&1
+netstat -ano | findstr /R /C:":%PORT% .*LISTENING" >nul 2>&1
 if not errorlevel 1 goto :ALREADY_RUNNING
 
 echo ============================================================================
@@ -25,8 +26,10 @@ echo                      HR ASM LICENSE CLEANER
 echo                      (c) Hans Richter 2026
 echo ============================================================================
 echo.
+echo  Modus          : Nur lokal ^(127.0.0.1^)
 echo  Lokale Adresse : %URL%
-echo  Bindung        : 127.0.0.1 ^(nur lokal auf diesem PC erreichbar^)
+echo  Tipp           : Fuer Freigabe im Buero stattdessen "start-buero-lan.bat"
+echo                   oder das Desktop-Icon "HR ASM License Cleaner (LAN)" nutzen.
 echo.
 echo  HINWEIS: Dieses Fenster waehrend der Nutzung geoeffnet lassen.
 echo           Zum Beenden einfach das Fenster schliessen oder STRG+C druecken.

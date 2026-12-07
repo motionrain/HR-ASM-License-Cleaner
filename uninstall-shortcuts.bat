@@ -3,9 +3,10 @@ setlocal
 chcp 65001 >nul
 title HR ASM License Cleaner - Verknuepfungen entfernen
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = Join-Path ([Environment]::GetFolderPath('Desktop')) 'HR ASM License Cleaner.lnk'; $s = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\HR ASM License Cleaner.lnk'; if (Test-Path $d) { Remove-Item $d -Force; Write-Host 'Desktop-Verknuepfung entfernt.' }; if (Test-Path $s) { Remove-Item $s -Force; Write-Host 'Startmenue-Verknuepfung entfernt.' }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$desktop = [Environment]::GetFolderPath('Desktop'); $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'; foreach ($name in @('HR ASM License Cleaner.lnk', 'HR ASM License Cleaner (LAN).lnk')) { foreach ($base in @($desktop, $startMenu)) { $p = Join-Path $base $name; if (Test-Path $p) { Remove-Item $p -Force; Write-Host ('Entfernt: ' + $p) } } }"
 
 echo.
-echo Fertig. Den Programmordner kannst du bei Bedarf manuell loeschen.
+echo Fertig. Falls du die LAN-Firewall-Freigabe angelegt hast, kannst du sie mit
+echo "firewall-lan-entfernen.bat" wieder schliessen. Den Ordner kannst du manuell loeschen.
 pause
 exit /b 0

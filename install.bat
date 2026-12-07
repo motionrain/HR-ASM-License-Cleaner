@@ -78,17 +78,19 @@ if errorlevel 1 goto :ERR_NPM_BUILD
 echo.
 
 REM --------------------------------------------------------------------------
-REM [4/5] Desktop- und Startmenue-Verknuepfung mit HR ASM Icon anlegen
+REM [4/5] Desktop- und Startmenue-Verknuepfungen (Lokal + Buero-LAN) anlegen
 REM --------------------------------------------------------------------------
 echo [4/5] Erstelle Desktop- und Startmenue-Verknuepfungen mit HR ASM Icon...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $dir = $env:HR_INSTALL_DIR; $target = Join-Path $dir 'start.bat'; $icon = Join-Path $dir 'public\app-icon.ico'; $desktop = [Environment]::GetFolderPath('Desktop'); $sc1 = $ws.CreateShortcut((Join-Path $desktop 'HR ASM License Cleaner.lnk')); $sc1.TargetPath = $target; $sc1.WorkingDirectory = $dir; $sc1.IconLocation = $icon; $sc1.Description = 'HR ASM License Cleaner - (c) Hans Richter 2026'; $sc1.Save(); $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'; $sc2 = $ws.CreateShortcut((Join-Path $startMenu 'HR ASM License Cleaner.lnk')); $sc2.TargetPath = $target; $sc2.WorkingDirectory = $dir; $sc2.IconLocation = $icon; $sc2.Description = 'HR ASM License Cleaner - (c) Hans Richter 2026'; $sc2.Save();"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $dir = $env:HR_INSTALL_DIR; $icon = Join-Path $dir 'public\app-icon.ico'; $desktop = [Environment]::GetFolderPath('Desktop'); $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'; $entries = @(@{Name='HR ASM License Cleaner.lnk'; Target='start.bat'; Desc='HR ASM License Cleaner (Nur lokal) - (c) Hans Richter 2026'}, @{Name='HR ASM License Cleaner (LAN).lnk'; Target='start-buero-lan.bat'; Desc='HR ASM License Cleaner (Buero-LAN Freigabe) - (c) Hans Richter 2026'}); foreach ($e in $entries) { foreach ($base in @($desktop, $startMenu)) { $sc = $ws.CreateShortcut((Join-Path $base $e.Name)); $sc.TargetPath = Join-Path $dir $e.Target; $sc.WorkingDirectory = $dir; $sc.IconLocation = $icon; $sc.Description = $e.Desc; $sc.Save(); } }"
 if errorlevel 1 goto :SHORTCUT_WARN
-echo       Verknuepfungen auf Desktop und im Startmenue erfolgreich erstellt!
+echo       Verknuepfungen erstellt:
+echo         - HR ASM License Cleaner        ^(Nur lokal auf diesem PC^)
+echo         - HR ASM License Cleaner ^(LAN^)  ^(Zum Teilen im Buero-Netzwerk^)
 goto :STEP_DONE
 
 :SHORTCUT_WARN
 echo       [WARNUNG] Verknuepfungen konnten nicht automatisch angelegt werden.
-echo       Du kannst das Tool jederzeit direkt ueber start.bat starten.
+echo       Du kannst das Tool jederzeit ueber start.bat oder start-buero-lan.bat starten.
 
 REM --------------------------------------------------------------------------
 REM [5/5] Abschluss und optionaler Sofortstart
@@ -97,13 +99,15 @@ REM --------------------------------------------------------------------------
 echo.
 echo ============================================================================
 echo   INSTALLATION ERFOLGREICH ABGESCHLOSSEN!
-echo   Starte das Tool jederzeit ueber das Desktop-Icon "HR ASM License Cleaner"
-echo   oder direkt per Doppelklick auf "start.bat".
+echo   - Nur lokal  : Desktop-Icon "HR ASM License Cleaner"  ^(start.bat^)
+echo   - Buero-LAN  : Desktop-Icon "HR ASM License Cleaner (LAN)" ^(start-buero-lan.bat^)
+echo   - Firewall   : "firewall-lan-freigeben.bat" fuer TCP-Port 3145 ^(Privat/Domaene^)
 echo ============================================================================
 echo.
 set "RUN_NOW="
-set /p "RUN_NOW=HR ASM License Cleaner jetzt direkt starten? (J/N): "
-if /i "%RUN_NOW%"=="J" start "" "%INSTALL_DIR%start.bat"
+set /p "RUN_NOW=Jetzt starten? [L]=Lokal, [B]=Buero-LAN, [N]=Beenden: "
+if /i "%RUN_NOW%"=="L" start "" "%INSTALL_DIR%start.bat"
+if /i "%RUN_NOW%"=="B" start "" "%INSTALL_DIR%start-buero-lan.bat"
 exit /b 0
 
 REM --------------------------------------------------------------------------
